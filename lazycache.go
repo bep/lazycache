@@ -14,7 +14,15 @@ func New[K comparable, V any](options Options[K, V]) *Cache[K, V] {
 	var onEvict simplelru.EvictCallback[K, *valueWrapper[V]] = nil
 	if options.OnEvict != nil {
 		onEvict = func(key K, value *valueWrapper[V]) {
-			value.wait()
+			if value.ready != nil {
+				select {
+				case <-value.ready:
+				default:
+					// GetOrCreate calls OnEvict when done.
+					value.evicted = true
+					return
+				}
+			}
 			if value.found {
 				options.OnEvict(key, value.value)
 			}
@@ -26,7 +34,8 @@ func New[K comparable, V any](options Options[K, V]) *Cache[K, V] {
 		panic(err)
 	}
 	c := &Cache[K, V]{
-		lru: lru,
+		lru:     lru,
+		onEvict: options.OnEvict,
 	}
 	return c
 }
@@ -38,6 +47,7 @@ type Options[K comparable, V any] struct {
 	MaxEntries int
 
 	// OnEvict is an optional callback that is called when an entry is evicted.
+	// Entries evicted while being created are passed to OnEvict once created.
 	OnEvict func(key K, value V)
 }
 
@@ -45,6 +55,8 @@ type Options[K comparable, V any] struct {
 type Cache[K comparable, V any] struct {
 	lru *simplelru.LRU[K, *valueWrapper[V]]
 	mu  sync.RWMutex
+
+	onEvict func(key K, value V)
 
 	zerov V
 }
@@ -61,24 +73,26 @@ func (c *Cache[K, V]) Delete(key K) bool {
 func (c *Cache[K, V]) DeleteFunc(matches func(key K, item V) bool) int {
 	c.mu.RLock()
 	keys := c.lru.Keys()
+	values := c.lru.Values()
+	c.mu.RUnlock()
 
-	var keysToDelete []K
-	for _, key := range keys {
-		w, _ := c.lru.Peek(key)
+	var toDelete []int
+	for i, w := range values {
 		if !w.wait().found {
 			continue
 		}
-		if matches(key, w.value) {
-			keysToDelete = append(keysToDelete, key)
+		if matches(keys[i], w.value) {
+			toDelete = append(toDelete, i)
 		}
 	}
-	c.mu.RUnlock()
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	var deleteCount int
-	for _, key := range keysToDelete {
-		if c.lru.Remove(key) {
+	for _, i := range toDelete {
+		// Skip entries replaced since we matched them.
+		if w, _ := c.lru.Peek(keys[i]); w == values[i] {
+			c.lru.Remove(keys[i])
 			deleteCount++
 		}
 	}
@@ -132,6 +146,14 @@ func (c *Cache[K, V]) GetOrCreate(key K, create func(key K) (V, error)) (V, bool
 			w.value = v
 			w.found = err == nil && !isPanic
 			close(w.ready)
+
+			if w.found && c.onEvict != nil {
+				c.mu.Lock()
+				if w.evicted {
+					c.onEvict(key, v)
+				}
+				c.mu.Unlock()
+			}
 
 			if err != nil || isPanic {
 				v = c.zerov
@@ -218,6 +240,9 @@ type valueWrapper[V any] struct {
 	found bool
 	err   error
 	ready chan struct{}
+
+	// evicted is set if the entry was evicted before it was ready.
+	evicted bool
 }
 
 func (w *valueWrapper[V]) wait() *valueWrapper[V] {
