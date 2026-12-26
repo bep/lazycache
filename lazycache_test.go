@@ -577,6 +577,32 @@ func TestDeleteFuncReplacedWhileWaiting(t *testing.T) {
 	})
 }
 
+// TestOnEvictUsesCache tests that OnEvict can use the cache.
+func TestOnEvictUsesCache(t *testing.T) {
+	c := qt.New(t)
+
+	var cache *Cache[int, int]
+	lens := make(chan int)
+	cache = New(Options[int, int]{
+		MaxEntries: 1,
+		OnEvict: func(key int, value int) {
+			lens <- cache.Len()
+		},
+	})
+
+	go func() {
+		cache.Set(1, 1)
+		cache.Set(2, 2)
+	}()
+
+	select {
+	case n := <-lens:
+		c.Assert(n, qt.Equals, 1)
+	case <-time.After(5 * time.Second):
+		t.Fatal("deadlock")
+	}
+}
+
 // TestOnEvictPendingEntryRecursive tests that a create func can evict its own
 // pending entry.
 func TestOnEvictPendingEntryRecursive(t *testing.T) {
