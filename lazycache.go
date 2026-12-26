@@ -11,6 +11,8 @@ import (
 
 // New creates a new Cache.
 func New[K comparable, V any](options Options[K, V]) *Cache[K, V] {
+	c := &Cache[K, V]{onEvict: options.OnEvict}
+
 	var onEvict simplelru.EvictCallback[K, *valueWrapper[V]] = nil
 	if options.OnEvict != nil {
 		onEvict = func(key K, value *valueWrapper[V]) {
@@ -24,7 +26,7 @@ func New[K comparable, V any](options Options[K, V]) *Cache[K, V] {
 				}
 			}
 			if value.found {
-				options.OnEvict(key, value.value)
+				c.evicted = append(c.evicted, evictedEntry[K, V]{key, value.value})
 			}
 		}
 	}
@@ -33,10 +35,7 @@ func New[K comparable, V any](options Options[K, V]) *Cache[K, V] {
 	if err != nil {
 		panic(err)
 	}
-	c := &Cache[K, V]{
-		lru:     lru,
-		onEvict: options.OnEvict,
-	}
+	c.lru = lru
 	return c
 }
 
@@ -48,6 +47,7 @@ type Options[K comparable, V any] struct {
 
 	// OnEvict is an optional callback that is called when an entry is evicted.
 	// Entries evicted while being created are passed to OnEvict once created.
+	// OnEvict may use the cache and may be called concurrently.
 	OnEvict func(key K, value V)
 }
 
@@ -57,15 +57,31 @@ type Cache[K comparable, V any] struct {
 	mu  sync.RWMutex
 
 	onEvict func(key K, value V)
+	evicted []evictedEntry[K, V]
 
 	zerov V
+}
+
+type evictedEntry[K comparable, V any] struct {
+	key   K
+	value V
+}
+
+// unlock unlocks c.mu and then calls OnEvict for the entries evicted while it was held.
+func (c *Cache[K, V]) unlock() {
+	evicted := c.evicted
+	c.evicted = nil
+	c.mu.Unlock()
+	for _, e := range evicted {
+		c.onEvict(e.key, e.value)
+	}
 }
 
 // Delete deletes the item with given key from the cache, returning if the
 // key was contained.
 func (c *Cache[K, V]) Delete(key K) bool {
 	c.mu.Lock()
-	defer c.mu.Unlock()
+	defer c.unlock()
 	return c.lru.Remove(key)
 }
 
@@ -87,7 +103,7 @@ func (c *Cache[K, V]) DeleteFunc(matches func(key K, item V) bool) int {
 	}
 
 	c.mu.Lock()
-	defer c.mu.Unlock()
+	defer c.unlock()
 	var deleteCount int
 	for _, i := range toDelete {
 		// Skip entries replaced since we matched them.
@@ -136,7 +152,7 @@ func (c *Cache[K, V]) GetOrCreate(key K, create func(key K) (V, error)) (V, bool
 	// Concurrent access to the same key will see w, but needs to wait for w.ready
 	// to get the value.
 	c.lru.Add(key, w)
-	c.mu.Unlock()
+	c.unlock()
 
 	isPanic := true
 
@@ -150,9 +166,9 @@ func (c *Cache[K, V]) GetOrCreate(key K, create func(key K) (V, error)) (V, bool
 			if w.found && c.onEvict != nil {
 				c.mu.Lock()
 				if w.evicted {
-					c.onEvict(key, v)
+					c.evicted = append(c.evicted, evictedEntry[K, V]{key, v})
 				}
-				c.mu.Unlock()
+				c.unlock()
 			}
 
 			if err != nil || isPanic {
@@ -178,7 +194,7 @@ func (c *Cache[K, V]) GetOrCreate(key K, create func(key K) (V, error)) (V, bool
 func (c *Cache[K, V]) Resize(size int) (evicted int) {
 	c.mu.Lock()
 	evicted = c.lru.Resize(size)
-	c.mu.Unlock()
+	c.unlock()
 	return evicted
 }
 
@@ -186,7 +202,7 @@ func (c *Cache[K, V]) Resize(size int) (evicted int) {
 func (c *Cache[K, V]) Set(key K, value V) {
 	c.mu.Lock()
 	c.lru.Add(key, &valueWrapper[V]{value: value, found: true})
-	c.mu.Unlock()
+	c.unlock()
 }
 
 func (c *Cache[K, V]) get(key K) *valueWrapper[V] {
@@ -202,7 +218,7 @@ func (c *Cache[K, V]) get(key K) *valueWrapper[V] {
 // created by another goroutine (via Set or GetOrCreate) after eviction.
 func (c *Cache[K, V]) deleteIfSame(key K, w *valueWrapper[V]) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
+	defer c.unlock()
 	if current, ok := c.lru.Peek(key); ok && current == w {
 		c.lru.Remove(key)
 	}
