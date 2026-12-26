@@ -425,8 +425,8 @@ func TestSetDuringGetOrCreate(t *testing.T) {
 	c.Assert(v, qt.Equals, "set-value")
 }
 
-// TestOnEvictWithPendingEntry tests that OnEvict correctly waits for
-// entries that are still being created.
+// TestOnEvictWithPendingEntry tests that OnEvict gets the final value of
+// entries evicted while still being created.
 func TestOnEvictWithPendingEntry(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c := qt.New(t)
@@ -460,10 +460,8 @@ func TestOnEvictWithPendingEntry(t *testing.T) {
 
 		<-createStarted
 
-		// Add entries to evict key 1. Set(3) triggers synchronous eviction of
-		// key 1, which calls value.wait() on the pending wrapper; the bubble's
-		// fake clock advances the 50ms create sleep so the eviction completes
-		// with the final value.
+		// Add entries to evict key 1. Set(3) evicts the pending key 1;
+		// OnEvict is called with the final value once the create completes.
 		cache.Set(2, "value2")
 		cache.Set(3, "value3")
 
@@ -477,6 +475,131 @@ func TestOnEvictWithPendingEntry(t *testing.T) {
 			}
 		}
 		c.Assert(foundKey1, qt.IsTrue)
+	})
+}
+
+// TestOnEvictPendingEntryCreateNeedsLock tests that evicting a pending entry
+// does not block its create func from using the cache.
+func TestOnEvictPendingEntryCreateNeedsLock(t *testing.T) {
+	c := qt.New(t)
+
+	evicted := make(chan int)
+	cache := New(Options[int, int]{
+		MaxEntries: 1,
+		OnEvict: func(key int, value int) {
+			evicted <- value
+		},
+	})
+
+	createStarted := make(chan struct{})
+	go func() {
+		cache.GetOrCreate(1, func(key int) (int, error) {
+			close(createStarted)
+			time.Sleep(10 * time.Millisecond)
+			cache.Get(2)
+			return 1, nil
+		})
+	}()
+
+	<-createStarted
+	go cache.Set(2, 2)
+
+	select {
+	case v := <-evicted:
+		c.Assert(v, qt.Equals, 1)
+	case <-time.After(5 * time.Second):
+		t.Fatal("deadlock")
+	}
+}
+
+// TestDeleteFuncPendingEntryCreateNeedsLock tests that DeleteFunc waiting for
+// a pending entry does not block its create func from using the cache.
+func TestDeleteFuncPendingEntryCreateNeedsLock(t *testing.T) {
+	c := qt.New(t)
+
+	cache := New(Options[int, int]{MaxEntries: 10})
+
+	createStarted := make(chan struct{})
+	go func() {
+		cache.GetOrCreate(1, func(key int) (int, error) {
+			close(createStarted)
+			time.Sleep(10 * time.Millisecond)
+			cache.Get(2)
+			return 1, nil
+		})
+	}()
+
+	<-createStarted
+	deleted := make(chan int)
+	go func() {
+		deleted <- cache.DeleteFunc(func(key int, value int) bool {
+			return true
+		})
+	}()
+
+	select {
+	case n := <-deleted:
+		c.Assert(n, qt.Equals, 1)
+	case <-time.After(5 * time.Second):
+		t.Fatal("deadlock")
+	}
+}
+
+// TestDeleteFuncReplacedWhileWaiting tests that DeleteFunc does not delete
+// an entry replaced while it waited for a pending entry.
+func TestDeleteFuncReplacedWhileWaiting(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := qt.New(t)
+
+		cache := New(Options[int, int]{MaxEntries: 10})
+		cache.Set(1, 1)
+
+		release := make(chan struct{})
+		go cache.GetOrCreate(2, func(key int) (int, error) {
+			<-release
+			return 2, nil
+		})
+		synctest.Wait()
+
+		deleted := make(chan int)
+		go func() {
+			deleted <- cache.DeleteFunc(func(key int, value int) bool {
+				return value == 1
+			})
+		}()
+		synctest.Wait()
+
+		cache.Set(1, 3)
+		close(release)
+		c.Assert(<-deleted, qt.Equals, 0)
+		v, _ := cache.Get(1)
+		c.Assert(v, qt.Equals, 3)
+	})
+}
+
+// TestOnEvictPendingEntryRecursive tests that a create func can evict its own
+// pending entry.
+func TestOnEvictPendingEntryRecursive(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := qt.New(t)
+
+		evicted := make(map[int]int)
+		cache := New(Options[int, int]{
+			MaxEntries: 1,
+			OnEvict: func(key int, value int) {
+				evicted[key] = value
+			},
+		})
+
+		v, _, err := cache.GetOrCreate(1, func(key int) (int, error) {
+			cache.GetOrCreate(2, func(key int) (int, error) {
+				return 2, nil
+			})
+			return 1, nil
+		})
+		c.Assert(err, qt.IsNil)
+		c.Assert(v, qt.Equals, 1)
+		c.Assert(evicted, qt.DeepEquals, map[int]int{1: 1})
 	})
 }
 
