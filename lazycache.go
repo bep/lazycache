@@ -199,6 +199,7 @@ func (c *Cache[K, V]) Resize(size int) (evicted int) {
 }
 
 // Set associates value with key.
+// A value it replaces is not passed to OnEvict; Delete the key first if that's needed.
 func (c *Cache[K, V]) Set(key K, value V) {
 	c.mu.Lock()
 	c.lru.Add(key, &valueWrapper[V]{value: value, found: true})
