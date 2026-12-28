@@ -603,6 +603,46 @@ func TestOnEvictUsesCache(t *testing.T) {
 	}
 }
 
+// TestOnEvictWaitsForEntryBeingCreated tests that OnEvict can wait for the
+// entry whose creation caused the eviction.
+func TestOnEvictWaitsForEntryBeingCreated(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		create func(key int) (int, error)
+	}{
+		{"success", func(key int) (int, error) { return key, nil }},
+		{"error", func(key int) (int, error) { return 0, errors.New("failed") }},
+		{"panic", func(key int) (int, error) { panic("failed") }},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			c := qt.New(t)
+
+			var cache *Cache[int, int]
+			evicted := make(chan int, 10)
+			cache = New(Options[int, int]{
+				MaxEntries: 1,
+				OnEvict: func(key int, value int) {
+					cache.Get(2)
+					evicted <- key
+				},
+			})
+			cache.Set(1, 1)
+
+			go func() {
+				defer func() { recover() }()
+				cache.GetOrCreate(2, test.create)
+			}()
+
+			select {
+			case key := <-evicted:
+				c.Assert(key, qt.Equals, 1)
+			case <-time.After(5 * time.Second):
+				t.Fatal("deadlock")
+			}
+		})
+	}
+}
+
 // TestOnEvictPendingEntryRecursive tests that a create func can evict its own
 // pending entry.
 func TestOnEvictPendingEntryRecursive(t *testing.T) {
