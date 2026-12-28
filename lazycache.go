@@ -152,7 +152,8 @@ func (c *Cache[K, V]) GetOrCreate(key K, create func(key K) (V, error)) (V, bool
 	// Concurrent access to the same key will see w, but needs to wait for w.ready
 	// to get the value.
 	c.lru.Add(key, w)
-	c.unlock()
+	// Leave any evicted entries for a later c.unlock, as OnEvict may wait for w.
+	c.mu.Unlock()
 
 	isPanic := true
 
